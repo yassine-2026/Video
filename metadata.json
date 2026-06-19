@@ -1,0 +1,6 @@
+{
+  "name": "Quran Video Generator Pro",
+  "description": "Hybrid AI System for generating Quranic videos with local assets and AI enhancements. Features offline-first capable architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
