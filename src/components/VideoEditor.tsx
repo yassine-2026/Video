@@ -56,7 +56,7 @@ export function VideoEditor() {
   };
 
   const handleGenerate = async () => {
-    if (!selectedSurah || !audioRef.current || fromAyah > toAyah) return;
+    if (!selectedSurah || fromAyah > toAyah) return;
     setGenerating(true);
     setVideoUrl(null);
     setProgress(0);
@@ -87,14 +87,60 @@ export function VideoEditor() {
 
       const AudioContext = window.AudioContext || (window as any).webkitAudioContext;
       const audioCtx = new AudioContext();
+
+      // 2. Pre-fetch and decode all audio buffers
+      const audioBuffers: AudioBuffer[] = [];
+      const ayahTimings: { ayah: any, startTime: number, duration: number }[] = [];
+      let currentTimeOffset = 0;
+
+      for (let i = 0; i < selectedAyahs.length; i++) {
+        const ayah = selectedAyahs[i];
+        setProgress(5 + Math.floor((i / selectedAyahs.length) * 20));
+        try {
+          const response = await fetch(ayah.audio);
+          const arrayBuffer = await response.arrayBuffer();
+          const buffer = await audioCtx.decodeAudioData(arrayBuffer);
+          audioBuffers.push(buffer);
+          ayahTimings.push({ ayah, startTime: currentTimeOffset, duration: buffer.duration });
+          currentTimeOffset += buffer.duration;
+        } catch (err) {
+          console.warn(`Failed to fetch/decode audio for ayah ${ayah.number}, using fallback silence`, err);
+          const silentBuffer = audioCtx.createBuffer(2, audioCtx.sampleRate * 3, audioCtx.sampleRate);
+          audioBuffers.push(silentBuffer);
+          ayahTimings.push({ ayah, startTime: currentTimeOffset, duration: 3 });
+          currentTimeOffset += 3;
+        }
+      }
+
+      setProgress(30);
+
+      // 3. Concatenate all audio buffers into one continuous buffer
+      const mergedBuffer = audioCtx.createBuffer(
+        2, 
+        Math.max(1, Math.floor(audioCtx.sampleRate * currentTimeOffset)), 
+        audioCtx.sampleRate
+      );
+
+      let offset = 0;
+      for (const buffer of audioBuffers) {
+        for (let channel = 0; channel < 2; channel++) {
+          const channelData = mergedBuffer.getChannelData(channel);
+          if (channel < buffer.numberOfChannels) {
+            channelData.set(buffer.getChannelData(channel), offset);
+          } else {
+            channelData.set(buffer.getChannelData(0), offset);
+          }
+        }
+        offset += buffer.length;
+      }
+
+      setProgress(40);
+
       const dest = audioCtx.createMediaStreamDestination();
-      
-      const captureAudio = new Audio();
-      captureAudio.crossOrigin = "anonymous";
-      const source = audioCtx.createMediaElementSource(captureAudio);
-      
+      const source = audioCtx.createBufferSource();
+      source.buffer = mergedBuffer;
       source.connect(dest);
-      source.connect(audioCtx.destination); 
+      source.connect(audioCtx.destination); // For preview
 
       const canvasStream = canvas.captureStream(30);
       const combinedStream = new MediaStream([
@@ -103,7 +149,7 @@ export function VideoEditor() {
       ]);
 
       const mimeType = MediaRecorder.isTypeSupported('video/mp4') ? 'video/mp4' : 'video/webm';
-      const mediaRecorder = new MediaRecorder(combinedStream, { mimeType, videoBitsPerSecond: 5000000 });
+      const mediaRecorder = new MediaRecorder(combinedStream, { mimeType, videoBitsPerSecond: 8000000 });
       const chunks: Blob[] = [];
       mediaRecorder.ondataavailable = (e) => chunks.push(e.data);
 
@@ -115,43 +161,30 @@ export function VideoEditor() {
         setProgress(100);
       };
 
-      let currentAyahIndex = 0;
       let isRecording = true;
-
-      const playNextAyah = async () => {
-        if (currentAyahIndex >= selectedAyahs.length) {
-          isRecording = false;
-          mediaRecorder.stop();
-          return;
-        }
-        const currentAyah = selectedAyahs[currentAyahIndex];
-        setCurrentPreviewAyahText(currentAyah.text);
-        setCurrentPreviewAyahEnglish(currentAyah.english);
-        captureAudio.src = currentAyah.audio;
-        try {
-          await captureAudio.play();
-        } catch (err) {
-          console.warn(`Audio play failed for Ayah ${currentAyah.number}. Skipping...`, err);
-          setTimeout(() => {
-            if (isRecording) {
-              currentAyahIndex++;
-              playNextAyah();
-            }
-          }, 3000);
-        }
-      };
-
-      captureAudio.onended = () => {
-        if (!isRecording) return;
-        currentAyahIndex++;
-        playNextAyah();
-      };
-
       mediaRecorder.start();
-      playNextAyah();
+      const startTime = audioCtx.currentTime;
+      source.start();
+
+      source.onended = () => {
+        if (!isRecording) return;
+        isRecording = false;
+        mediaRecorder.stop();
+        source.disconnect();
+      };
 
       const drawFrame = () => {
         if (!isRecording) return;
+        const currentPlaybackTime = audioCtx.currentTime - startTime;
+        
+        const currentAyahTiming = ayahTimings.find(t => 
+           currentPlaybackTime >= t.startTime && currentPlaybackTime < (t.startTime + t.duration)
+        ) || ayahTimings[ayahTimings.length - 1];
+
+        if (currentAyahTiming) {
+          setCurrentPreviewAyahText(currentAyahTiming.ayah.text);
+          setCurrentPreviewAyahEnglish(currentAyahTiming.ayah.english);
+        }
 
         // Draw background
         const scale = Math.max(canvas.width / bgImg.width, canvas.height / bgImg.height);
@@ -168,17 +201,16 @@ export function VideoEditor() {
         
         // Wrap arabic text loosely
         ctx.font = 'bold 80px "Amiri", serif';
-        const ayahText = selectedAyahs[Math.min(currentAyahIndex, selectedAyahs.length - 1)]?.text || selectedSurah.name;
+        const ayahText = currentAyahTiming ? currentAyahTiming.ayah.text : selectedSurah.name;
         wrapText(ctx, ayahText, canvas.width / 2, canvas.height / 2 - 100, canvas.width - 200, 120);
         
         ctx.font = 'bold 40px sans-serif';
-        const ayahEnglish = selectedAyahs[Math.min(currentAyahIndex, selectedAyahs.length - 1)]?.english || selectedSurah.englishName;
+        const ayahEnglish = currentAyahTiming ? currentAyahTiming.ayah.english : selectedSurah.englishName;
         wrapText(ctx, ayahEnglish, canvas.width / 2, canvas.height / 2 + 200, canvas.width - 200, 60);
 
-        // Progress bar simulation
-        const currentAudioProgress = isNaN(captureAudio.duration) ? 0 : (captureAudio.currentTime / captureAudio.duration);
-        const globalProgress = (currentAyahIndex + Math.max(0, currentAudioProgress)) / selectedAyahs.length;
-        setProgress(Math.floor(globalProgress * 100));
+        // Progress update
+        const globalProgress = Math.min(1, currentPlaybackTime / Math.max(1, currentTimeOffset));
+        setProgress(40 + Math.floor(globalProgress * 60));
         
         ctx.fillStyle = 'rgba(255,255,255,0.2)';
         ctx.fillRect(100, canvas.height - 150, canvas.width - 200, 10);
